@@ -16,18 +16,16 @@ interface Reading {
 }
 
 /**
- * The editor side of the highlight: one soft mark over the sentence being
- * spoken. The sentence's range, and its paragraph's, live in the editor
- * state, so they move along when the note is edited while it is read, and
- * the plugin reads them back from there to know where the next sentence (or
- * paragraph) starts. Only the sentence is marked.
+ * The editor side of the highlight: the sentence's range, and its
+ * paragraph's, live in the editor state, so they move along when the note is
+ * edited while it is read, and the plugin reads them back from there to know
+ * where the next sentence (or paragraph) starts. Nothing is marked in the
+ * editor itself; reading view has its own highlight, over the words.
  */
 const setReading = StateEffect.define<ReadingRange | null>();
 
-const mark = Decoration.mark({ class: 'readaloud-current' });
-
-function decorations(range: ReadingRange | null): DecorationSet {
-  return range && range.from < range.to ? Decoration.set([mark.range(range.from, range.to)]) : Decoration.none;
+function decorations(): DecorationSet {
+  return Decoration.none;
 }
 
 function mapRange(changes: ChangeDesc, r: { from: number; to: number }): { from: number; to: number } {
@@ -43,12 +41,12 @@ const readingField = StateField.define<Reading>({
         const r = e.value;
         if (!r) return { range: null, deco: Decoration.none };
         const range = { from: r.from, to: r.to, block: { from: r.block.from, to: r.block.to } };
-        return { range, deco: decorations(range) };
+        return { range, deco: decorations() };
       }
     }
     if (!value.range || !tr.docChanged) return value;
     const range = { ...mapRange(tr.changes, value.range), block: mapRange(tr.changes, value.range.block) };
-    return { range, deco: decorations(range) };
+    return { range, deco: decorations() };
   },
   provide: (f) => EditorView.decorations.from(f, (v) => v.deco),
 });

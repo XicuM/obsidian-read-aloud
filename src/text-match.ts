@@ -67,4 +67,4 @@ function keyLength(text: string): number {
   return n;
 }
 
-export { matchText, keyLength };
+export { matchText, keyLength, isKey, foldCase };
