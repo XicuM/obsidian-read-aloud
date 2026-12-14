@@ -81,8 +81,11 @@ for (const [state, engine] of states) {
     }
     // The groups are always there, so the search finds them.
     const headings = new Set(all.map((r) => r.heading));
-    for (const h of ['Speech engine', 'Voice', 'Download voices', 'Reading', 'Advanced']) assert.ok(headings.has(h), h);
+    for (const h of ['Speech engine', 'Voice', 'Download voices', 'Reading', 'Filters', 'Advanced']) assert.ok(headings.has(h), h);
     assert.ok(all.some((r) => r.name === 'Speed'));
+    for (const key of ['skipTables', 'skipFootnotes', 'skipHeadings', 'skipBlockquotes', 'skipCallouts', 'skipInlineCode', 'skipInlineMath', 'skipTags']) {
+      assert.ok(all.some((r) => r.control?.key === key), key);
+    }
   });
 }
 

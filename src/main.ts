@@ -1,12 +1,12 @@
 import {
   Plugin, PluginSettingTab, Notice, MarkdownView, FileSystemAdapter, Modal, MarkdownRenderer,
-  Component, setIcon, setTooltip, getLanguage,
+  Component, setIcon, setTooltip, getLanguage, Menu,
 } from 'obsidian';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { segment, speakable as segmentText } from './segmenter.ts';
-import { matchText, keyLength } from './text-match.ts';
+import { segment, speakable } from './segmenter.ts';
+import { matchText, keyLength, isKey, foldCase } from './text-match.ts';
 import { PiperClient } from './piper-client.ts';
 import {
   EdgeClient, BUILT_IN_VOICES, chooseEdgeVoice, edgeVoiceName, fetchEdgeVoices, localeOfVoice,
@@ -17,7 +17,8 @@ import * as voices from './voices.ts';
 import { readingField, showReading, readingRange } from './highlight.ts';
 import type { App, Setting, SettingDefinitionItem, SettingGroupItem, TFile } from 'obsidian';
 import type { EditorView } from '@codemirror/view';
-import type { Sentence } from './segmenter.ts';
+import type { Filters, Sentence } from './segmenter.ts';
+import type { TextPoint } from './text-match.ts';
 import type { Voice } from './voices.ts';
 import type { Calibre } from './calibre.ts';
 import type { ErrorInfo, ServerInfo, Catalog } from './piper-client.ts';
@@ -37,6 +38,14 @@ export interface ReadAloudSettings {
   maxLength: number;
   paragraphPause: number;
   follow: boolean;
+  skipTables: boolean;
+  skipFootnotes: boolean;
+  skipHeadings: boolean;
+  skipBlockquotes: boolean;
+  skipCallouts: boolean;
+  skipInlineCode: boolean;
+  skipInlineMath: boolean;
+  skipTags: boolean;
 }
 
 /** A piece of a sentence's audio, as Piper sends it. */
@@ -56,6 +65,8 @@ interface Track {
   sources: AudioBufferSourceNode[];
   startAt?: number;
   finished?: boolean;
+  /** How many seconds of audio it has, once known. */
+  duration?: number;
 }
 
 /** Reading one note. */
@@ -69,6 +80,42 @@ interface Session {
   loading: boolean;
   /** The Piper .onnx file, or the Edge voice, read with. */
   model: string | null;
+  /** The sentences of a selection being read, instead of the note's. */
+  customSentences: Sentence[] | null;
+}
+
+/** Where reading starts: at the cursor, at the top, in the selection, or in the selection if there is one. */
+type StartWhere = 'cursor' | 'start' | 'selection' | 'auto';
+
+/** A word of the sentence being read in reading view, as a range in the page. */
+interface PreviewWord {
+  range: Range;
+  weight: number;
+}
+
+/** Where `matchText` found a sentence: a start and an end in the text nodes. */
+type MatchFound = NonNullable<ReturnType<typeof matchText>>;
+
+/** The sentence clicked in reading view, and the word in it that was clicked. */
+interface SentencePick {
+  seg: Sentence;
+  word: string | null;
+}
+
+/** The words of the sentence marked in reading view, and when each is due. */
+interface PreviewWords {
+  win: PageWindow;
+  words: PreviewWord[];
+  totalWeight: number;
+  trackId: number | undefined;
+}
+
+/** The speed slider, opened from the note's header. */
+interface SpeedPopover {
+  pop: HTMLElement;
+  doc: Document;
+  onDown: (ev: PointerEvent) => void;
+  onKey: (ev: KeyboardEvent) => void;
 }
 
 /** The parts of the two speech clients that reading uses. */
@@ -127,6 +174,24 @@ function editorView(view: MarkdownView): EditorView | null {
   return editor?.cm ?? null;
 }
 
+/**
+ * The text as Piper reads it best. Piper takes a colon as nothing at all and
+ * stumbles over brackets, but it knows what a comma, a semicolon and a full
+ * stop are: those become the pauses. "10:30" keeps its colon, and ":" at the
+ * end of a piece becomes a full stop.
+ */
+function preparePiperText(text: string): string {
+  return text
+    .replace(/\s*\(\s*/g, ', ')
+    .replace(/\s*\)(?=[.,;:!?])/g, '')
+    .replace(/\s*\)\s*/g, ', ')
+    .replace(/(?<!\d):\s+/g, '; ')
+    .replace(/(?<!\d):$/g, '.')
+    .replace(/\s*,\s*,+/g, ', ')
+    .replace(/^,\s*/, '')
+    .trim();
+}
+
 const DEFAULT_SETTINGS: ReadAloudSettings = {
   engine: 'piper',    // offline; Edge sends the text to Microsoft, so only if chosen
   edgeVoice: '',      // empty: a voice in the user's language (Noémi for Hungarian)
@@ -137,6 +202,14 @@ const DEFAULT_SETTINGS: ReadAloudSettings = {
   maxLength: 300,
   paragraphPause: 0.5,
   follow: true,
+  skipTables: true,
+  skipFootnotes: true,
+  skipHeadings: false,
+  skipBlockquotes: false,
+  skipCallouts: false,
+  skipInlineCode: false,
+  skipInlineMath: false,
+  skipTags: true,
 };
 
 /**
@@ -161,8 +234,19 @@ class ReadAloudPlugin extends Plugin {
   test: TestPlayback | null = null;
   foundCalibre: Calibre | null | undefined = undefined;
   lastCatalog: Catalog | null = null;
-  sentenceCache: { doc: unknown; max: number; sentences: Sentence[] } | null = null;
+  sentenceCache: { doc: unknown; max: number; filterKey: string; sentences: Sentence[] } | null = null;
   previewWin: PageWindow | null = null;
+  /** The words of the sentence being read in reading view, fading one by one. */
+  previewWordState: PreviewWords | null = null;
+  wordRafId = 0;
+  /** Until then, the user scrolls: the page is not scrolled along. */
+  manualScrollUntil = 0;
+  /** The reading view being read, marked so clicks in it read from there. */
+  activePreviewEl: HTMLElement | null = null;
+  /** A silent looping sound that keeps the note in the media controls (MPRIS, earbuds). */
+  mediaEl: HTMLAudioElement | null = null;
+  mediaElUrl: string | null = null;
+  speedPopover: SpeedPopover | null = null;
   status!: HTMLElement;
   statusLabel!: HTMLElement;
   pauseButton!: HTMLElement;
@@ -217,6 +301,17 @@ class ReadAloudPlugin extends Plugin {
       },
     });
     this.addCommand({
+      id: 'read-selection',
+      name: 'Read selection aloud',
+      checkCallback: (checking) => {
+        const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+        const cm = view ? editorView(view) : null;
+        if (!view || !cm || !this.getSelectedText(view, cm)) return false;
+        if (!checking) void this.startInView(view, 'selection');
+        return true;
+      },
+    });
+    this.addCommand({
       id: 'pause-resume',
       name: 'Pause / resume',
       checkCallback: (checking) => {
@@ -256,24 +351,90 @@ class ReadAloudPlugin extends Plugin {
 
     this.registerEvent(this.app.workspace.on('editor-menu', (menu, _editor, info) => {
       if (!(info instanceof MarkdownView)) return;
+      const cm = editorView(info);
+      if (cm && this.getSelectedText(info, cm)) {
+        menu.addItem((item) => item
+          .setTitle('Read selection aloud')
+          .setIcon('volume-2')
+          .onClick(() => { void this.startInView(info, 'selection'); }));
+      }
       menu.addItem((item) => item
         .setTitle('Read aloud from here')
         .setIcon('volume-2')
         .onClick(() => { void this.startInView(info, 'cursor'); }));
     }));
 
+    // Reading view has no editor menu: a selection there gets its own menu.
+    this.registerDomEvent(document, 'contextmenu', (e) => {
+      const target = e.target;
+      if (!(target instanceof Node)) return;
+      const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+      if (!view || view.getMode() !== 'preview') return;
+      const previewEl = view.previewMode.containerEl;
+      if (!previewEl.contains(target)) return;
+      const cm = editorView(view);
+      const sel = cm ? this.getSelectedText(view, cm) : '';
+      if (!sel) return;
+      e.preventDefault();
+      const menu = new Menu();
+      menu.addItem((item) => item
+        .setTitle('Read selection aloud')
+        .setIcon('volume-2')
+        .onClick(() => { void this.startInView(view, 'selection'); }));
+      menu.addItem((item) => item
+        .setTitle('Copy')
+        .setIcon('copy')
+        .onClick(() => { void navigator.clipboard.writeText(sel); }));
+      menu.showAtMouseEvent(e);
+    });
+
+    // Clicking a sentence in reading view reads it from there.
+    this.registerDomEvent(document, 'click', (e) => this.onPreviewClick(e), true);
+    // Scrolling by hand holds the page still for a while.
+    this.registerDomEvent(document, 'wheel', (e) => {
+      if (!this.session || !(e.target instanceof Node)) return;
+      const previewEl = this.session.view.previewMode.containerEl;
+      if (previewEl.contains(e.target)) this.manualScrollUntil = Date.now() + 8000;
+    }, { passive: true });
+
     // Reading a note that is closed or replaced in its tab makes no sense.
-    this.registerEvent(this.app.workspace.on('layout-change', () => this.checkView()));
-    this.registerEvent(this.app.workspace.on('file-open', () => this.checkView()));
+    this.registerEvent(this.app.workspace.on('layout-change', () => {
+      this.checkView();
+      this.updateHeaderControls();
+    }));
+    this.registerEvent(this.app.workspace.on('file-open', () => {
+      this.checkView();
+      this.updateHeaderControls();
+    }));
+    this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.updateHeaderControls()));
+    // The reading view's word highlights take the theme's accent color.
+    this.registerEvent(this.app.workspace.on('css-change', () => this.syncThemeAccent()));
+    this.syncThemeAccent();
+    this.updateHeaderControls();
 
     this.addSettingTab(new ReadAloudSettingTab(this.app, this));
   }
 
   onunload(): void {
+    this.closeSpeedPopover();
     this.stop();
     this.piper.stop();
     this.edge.stop();
+    if (this.mediaEl) {
+      this.mediaEl.pause();
+      this.mediaEl.remove();
+      this.mediaEl = null;
+    }
+    if (this.mediaElUrl) {
+      URL.revokeObjectURL(this.mediaElUrl);
+      this.mediaElUrl = null;
+    }
+    this.activePreviewEl?.classList.remove('readaloud-active-preview');
+    this.activePreviewEl = null;
     if (this.audio) void this.audio.close();
+    for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+      leaf.view.containerEl.querySelector('.readaloud-header-controls')?.remove();
+    }
   }
 
   pluginDir(): string {
@@ -286,6 +447,41 @@ class ReadAloudPlugin extends Plugin {
   audioContext(): AudioContext {
     if (!this.audio || this.audio.state === 'closed') this.audio = new AudioContext();
     return this.audio;
+  }
+
+  /**
+   * A silent sound that loops for ten seconds, for the media controls: the
+   * operating system (MPRIS on Linux, the buttons of Bluetooth earbuds) shows
+   * and controls what an <audio> element plays, not what an AudioContext does.
+   * The real sound keeps going straight to the speakers.
+   */
+  ensureMediaEl(): HTMLAudioElement {
+    if (this.mediaEl) return this.mediaEl;
+    const dataLen = 80000;   // ten seconds of 8 kHz, 8-bit mono
+    const buf = new ArrayBuffer(44 + dataLen);
+    const dv = new DataView(buf);
+    const ws = (o: number, str: string): void => {
+      for (let i = 0; i < str.length; i++) dv.setUint8(o + i, str.charCodeAt(i));
+    };
+    ws(0, 'RIFF');
+    dv.setUint32(4, 36 + dataLen, true);
+    ws(8, 'WAVEfmt ');
+    dv.setUint32(16, 16, true);
+    dv.setUint16(20, 1, true);
+    dv.setUint16(22, 1, true);
+    dv.setUint32(24, 8000, true);
+    dv.setUint32(28, 8000, true);
+    dv.setUint16(32, 1, true);
+    dv.setUint16(34, 8, true);
+    ws(36, 'data');
+    dv.setUint32(40, dataLen, true);
+    new Uint8Array(buf, 44).fill(128);   // 128 is silence in 8-bit PCM
+    this.mediaElUrl = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+    this.mediaEl = document.body.createEl('audio');
+    this.mediaEl.setCssProps({ display: 'none' });
+    this.mediaEl.src = this.mediaElUrl;
+    this.mediaEl.loop = true;
+    return this.mediaEl;
   }
 
   // ------------------------------------------------------------ speech engine
@@ -356,6 +552,7 @@ class ReadAloudPlugin extends Plugin {
   async testVoice(voice: Voice): Promise<void> {
     this.stop();
     this.stopTest();
+    this.manualScrollUntil = 0;
     const { dir } = await this.catalog();   // (re)starts the server, and the folder may have changed
     void this.audioContext().resume();
     const model = path.join(dir, voice.key + '.onnx');
@@ -368,6 +565,7 @@ class ReadAloudPlugin extends Plugin {
   testEdgeVoice(name: string): void {
     this.stop();
     this.stopTest();
+    this.manualScrollUntil = 0;
     void this.audioContext().resume();
     const lang = localeOfVoice(name).replace('-', '_');
     this.test = { id: this.nextTrackId++, head: 0, sources: [], model: name };
@@ -407,21 +605,73 @@ class ReadAloudPlugin extends Plugin {
     void this.startInView(view, 'cursor');
   }
 
-  async startInView(view: MarkdownView, where: 'cursor' | 'start', retried = false): Promise<void> {
+  /** Which parts of the Markdown are left out of what is read, from the settings. */
+  currentFilters(): Filters {
+    return {
+      skipTables: this.settings.skipTables,
+      skipFootnotes: this.settings.skipFootnotes,
+      skipHeadings: this.settings.skipHeadings,
+      skipBlockquotes: this.settings.skipBlockquotes,
+      skipCallouts: this.settings.skipCallouts,
+      skipInlineCode: this.settings.skipInlineCode,
+      skipInlineMath: this.settings.skipInlineMath,
+      skipTags: this.settings.skipTags,
+    };
+  }
+
+  /** What is selected in the view, in editing or in reading view, trimmed; '' if nothing is. */
+  getSelectedText(view: MarkdownView, cm: EditorView): string {
+    if (view.getMode() === 'preview') {
+      const sel = view.containerEl.ownerDocument.defaultView?.getSelection();
+      const previewEl = view.previewMode.containerEl;
+      if (!sel || sel.isCollapsed) return '';
+      const anchor = sel.anchorNode;
+      if (!anchor || !previewEl.contains(anchor)) return '';
+      return sel.toString().trim();
+    }
+    const { from, to } = cm.state.selection.main;
+    if (from === to) return '';
+    return cm.state.sliceDoc(from, to).trim();
+  }
+
+  async startInView(view: MarkdownView, where: StartWhere, retried = false): Promise<void> {
     const cm = editorView(view);
     if (!cm) {
       new Notice('This view cannot be read aloud.');
       return;
     }
+    const selText = where === 'selection' || where === 'auto' ? this.getSelectedText(view, cm) : '';
+    const mode: StartWhere = where === 'auto' ? (selText ? 'selection' : 'start') : where;
     let offset = 0;
-    if (where === 'cursor') {
+    if (mode === 'cursor') {
       offset = view.getMode() === 'preview' ? this.previewTopOffset(view, cm) : cm.state.selection.main.head;
     }
     this.stop();
     this.stopTest();
-    const sentences = segment(cm.state.doc.toString(), { maxLength: this.settings.maxLength });
-    let seg = sentences.find((p) => p.to > offset);
-    if (!seg && where === 'cursor') seg = sentences[0];
+    this.manualScrollUntil = 0;
+    const filters = this.currentFilters();
+    let customSentences: Sentence[] | null = null;
+    let seg: Sentence | null = null;
+    if (mode === 'selection') {
+      if (!selText) {
+        new Notice('Select some text to read aloud.');
+        return;
+      }
+      customSentences = segment(selText, { maxLength: this.settings.maxLength, filters });
+      // A selection without anything speakable (a table, say, when tables are
+      // skipped) is read as plain text rather than not at all.
+      if (!customSentences.length) {
+        const fallback = speakable(selText, filters);
+        if (fallback) {
+          customSentences = [{ from: 0, to: selText.length, text: fallback, block: { from: 0, to: selText.length } }];
+        }
+      }
+      seg = customSentences[0] ?? null;
+    } else {
+      const sentences = segment(cm.state.doc.toString(), { maxLength: this.settings.maxLength, filters });
+      seg = sentences.find((p) => p.to > offset) ?? null;
+      if (!seg && mode === 'cursor') seg = sentences[0] ?? null;
+    }
     if (!seg) {
       new Notice('There is nothing to read in this note.');
       return;
@@ -430,7 +680,7 @@ class ReadAloudPlugin extends Plugin {
     // `loading` lasts until the first sound: starting calibre and loading the
     // voice takes a few seconds the first time.
     const session: Session = {
-      view, cm, file: view.file, current: null, next: null, paused: false, loading: true, model: null,
+      view, cm, file: view.file, customSentences, current: null, next: null, paused: false, loading: true, model: null,
     };
     this.session = session;
     this.updateStatus();
@@ -465,7 +715,7 @@ class ReadAloudPlugin extends Plugin {
    * ever: if no sound comes in 20 seconds, restart the server and try once more.
    * (Edge gives up on a sentence after 15 seconds by itself, and says why.)
    */
-  watchStart(session: Session, view: MarkdownView, where: 'cursor' | 'start', retried: boolean): void {
+  watchStart(session: Session, view: MarkdownView, where: StartWhere, retried: boolean): void {
     window.setTimeout(() => {
       if (this.session !== session || !session.loading || session.paused) return;
       this.stop();
@@ -502,7 +752,8 @@ class ReadAloudPlugin extends Plugin {
     };
     const speaker = this.speaker();
     if (session.model) speaker.setVoice(session.model, this.settings.speed);
-    speaker.speak(track.id, seg.text);
+    const spoken = this.usingEdge() ? seg.text : preparePiperText(seg.text);
+    speaker.speak(track.id, spoken || seg.text);
     return track;
   }
 
@@ -534,12 +785,15 @@ class ReadAloudPlugin extends Plugin {
    * so they are only worked out again after an edit.
    */
   sentences(session: Session): Sentence[] {
+    if (session.customSentences) return session.customSentences;
     const doc = session.cm.state.doc;
     const max = this.settings.maxLength;
+    const filters = this.currentFilters();
+    const filterKey = JSON.stringify(filters);
     const cache = this.sentenceCache;
-    if (cache && cache.doc === doc && cache.max === max) return cache.sentences;
-    const sentences = segment(doc.toString(), { maxLength: max });
-    this.sentenceCache = { doc, max, sentences };
+    if (cache && cache.doc === doc && cache.max === max && cache.filterKey === filterKey) return cache.sentences;
+    const sentences = segment(doc.toString(), { maxLength: max, filters });
+    this.sentenceCache = { doc, max, filterKey, sentences };
     return sentences;
   }
 
@@ -588,6 +842,7 @@ class ReadAloudPlugin extends Plugin {
     const at = Math.max(this.audioContext().currentTime + 0.03, this.playhead);
     const source = this.playChunk(chunk, at);
     this.playhead = at + chunk.samples.length / chunk.rate;
+    track.duration = (track.duration ?? 0) + chunk.samples.length / chunk.rate;
     if (track.startAt === undefined) track.startAt = at;
     track.pending++;
     track.sources.push(source);
@@ -617,14 +872,22 @@ class ReadAloudPlugin extends Plugin {
       this.stop();
       return;
     }
-    const range = readingRange(session.cm) ?? track.seg;
-    const seg = this.sentenceAfter(session, range.to);
+    let seg: Sentence | null = null;
+    let newBlock = false;
+    if (session.customSentences) {
+      const idx = session.customSentences.indexOf(track.seg);
+      seg = idx >= 0 ? session.customSentences[idx + 1] ?? null : null;
+      newBlock = !!seg && seg.block !== track.seg.block;
+    } else {
+      const range = readingRange(session.cm) ?? track.seg;
+      seg = this.sentenceAfter(session, range.to);
+      newBlock = !!seg && seg.block.from >= range.block.to;
+    }
     if (!seg) {
       this.stop();
       return;
     }
     // Piper pauses after each sentence itself; a new paragraph gets more.
-    const newBlock = seg.block.from >= range.block.to;
     this.playhead = this.audioContext().currentTime
       + (newBlock ? this.settings.paragraphPause / this.settings.speed : 0);
     this.play(session, seg);
@@ -735,6 +998,7 @@ class ReadAloudPlugin extends Plugin {
 
   viewAlive(): boolean {
     const s = this.session;
+    if (!s) this.closeSpeedPopover();
     return !!s && s.cm.dom.isConnected && s.view.file === s.file;
   }
 
@@ -748,55 +1012,387 @@ class ReadAloudPlugin extends Plugin {
   // ------------------------------------------------------------ showing it
 
   highlight(session: Session, seg: Sentence): void {
-    showReading(session.cm, { from: seg.from, to: seg.to, block: seg.block }, this.settings.follow);
+    showReading(session.cm, { from: seg.from, to: seg.to, block: seg.block }, false);
     this.highlightPreview(session, seg, this.settings.follow);
   }
 
   /**
-   * In reading view, the editor's highlight is not visible, so the sentence
-   * is found in the rendered text and marked with a CSS custom highlight,
-   * which leaves the rendered page itself untouched.
+   * In reading view, the editor's highlight is not visible: the sentence is
+   * found in the rendered text and its words are marked with CSS custom
+   * highlights, which leave the rendered page itself untouched. The word being
+   * spoken is the brightest, the ones just before it fade out.
    */
   highlightPreview(session: Session, seg: Sentence, scroll: boolean): void {
     this.clearPreviewHighlight();
     if (session.view.getMode() !== 'preview') return;
     try {
       const doc = session.cm.state.doc;
-      const range = readingRange(session.cm) ?? seg;
-      const first = doc.lineAt(range.block.from).number - 1;
-      const last = doc.lineAt(range.to).number - 1;
       const preview = session.view.previewMode;
       const { renderer } = preview as unknown as PreviewInternals;
-      const sections = renderer.sections.filter((s) => s.lineEnd >= first && s.lineStart <= last);
-      if (!sections.length) return;
-      if (scroll && !sections[0].el.isConnected) preview.applyScroll(first);
+      const connected = renderer.sections.filter((s) => s.el.isConnected);
+      if (!connected.length) return;
       // The note may be in a pop-out window, which has its own document and
       // its own highlights.
-      const page = sections[0].el.ownerDocument;
+      const page = connected[0].el.ownerDocument;
       const win = page.defaultView as PageWindow | null;
       if (!win || !('highlights' in win.CSS)) return;
-      const nodes: Text[] = [];
-      for (const s of sections) {
-        const walker = page.createTreeWalker(s.el, NodeFilter.SHOW_TEXT);
-        for (let n = walker.nextNode(); n; n = walker.nextNode()) nodes.push(n as Text);
+
+      // The front matter renders into the first sections, and is not read.
+      const collectNodes = (secs: PreviewSection[]): Text[] => {
+        const list: Text[] = [];
+        for (const s of secs) {
+          if (s.el.classList.contains('mod-frontmatter') || s.el.querySelector('.metadata-container')) continue;
+          const walker = page.createTreeWalker(s.el, NodeFilter.SHOW_TEXT);
+          for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+            if (n.parentElement?.closest('.metadata-container, .frontmatter')) continue;
+            list.push(n as Text);
+          }
+        }
+        return list;
+      };
+      const findInSections = (secs: PreviewSection[], hint: number): { nodes: Text[]; found: MatchFound } | null => {
+        const nodes = collectNodes(secs);
+        const found = matchText(nodes.map((n) => n.data), seg.text, hint);
+        return found ? { nodes, found } : null;
+      };
+
+      // First the sections the sentence is in, then, if it was rendered
+      // elsewhere (a selection's copy, a callout), the whole note.
+      let res: { nodes: Text[]; found: MatchFound } | null = null;
+      let matchedConn: PreviewSection[] = [];
+      if (!session.customSentences) {
+        const range = readingRange(session.cm) ?? seg;
+        const first = doc.lineAt(Math.min(range.block.from, doc.length)).number - 1;
+        const last = doc.lineAt(Math.min(range.to, doc.length)).number - 1;
+        const matched = renderer.sections.filter((s) => s.lineEnd >= first && s.lineStart <= last);
+        if (matched.length && scroll && !matched[0].el.isConnected) preview.applyScroll(first);
+        matchedConn = matched.filter((s) => s.el.isConnected);
+        if (matchedConn.length) {
+          // Repeated sentences: the one closest to where it should be.
+          let hint = 0;
+          if (Number.isFinite(matchedConn[0].lineStart)) {
+            const lineNum = Math.min(Math.max(1, matchedConn[0].lineStart + 1), doc.lines);
+            const lineFrom = doc.line(lineNum).from;
+            if (range.from > lineFrom) {
+              hint = keyLength(speakable(doc.sliceString(lineFrom, range.from), this.currentFilters()));
+            }
+          }
+          res = findInSections(matchedConn, hint);
+        }
       }
-      const hint = keyLength(segmentText(doc.sliceString(doc.line(sections[0].lineStart + 1).from, range.from)));
-      const found = matchText(nodes.map((n) => n.data), seg.text, hint);
-      if (!found) return;
-      const marked = page.createRange();
-      marked.setStart(nodes[found.start[0]], found.start[1]);
-      marked.setEnd(nodes[found.end[0]], found.end[1]);
-      win.CSS.highlights.set('readaloud-current', new win.Highlight(marked));
+      if (!res) res = findInSections(connected, 0);
+
+      let words: PreviewWord[] = [];
+      let totalWeight = 0;
+      let scrollEl: HTMLElement | null = null;
+      if (res) {
+        const { nodes, found } = res;
+        // The sentence's characters, each with the text node it came from.
+        let full = '';
+        const pos: TextPoint[] = [];
+        for (let ni = found.start[0]; ni <= found.end[0]; ni++) {
+          const data = nodes[ni].data;
+          const from = ni === found.start[0] ? found.start[1] : 0;
+          const to = ni === found.end[0] ? found.end[1] : data.length;
+          for (let oi = from; oi < to; oi++) {
+            full += data[oi];
+            pos.push([ni, oi]);
+          }
+        }
+        for (const m of full.matchAll(/\S+/g)) {
+          const sIdx = m.index;
+          const eIdx = sIdx + m[0].length - 1;
+          const r = page.createRange();
+          r.setStart(nodes[pos[sIdx][0]], pos[sIdx][1]);
+          r.setEnd(nodes[pos[eIdx][0]], pos[eIdx][1] + 1);
+          // Longer words and the end of a clause take longer to say.
+          const w = Math.max(2, m[0].length) + (/[.,;:!?)]$/.test(m[0]) ? 3 : 0);
+          totalWeight += w;
+          words.push({ range: r, weight: w });
+        }
+        scrollEl = nodes[found.start[0]]?.parentElement ?? null;
+      } else {
+        // The sentence is in the page but not as its source says (a line
+        // break added, punctuation changed): find its words one by one.
+        const fuzzy = (matchedConn.length ? this.matchWordsFuzzy(page, collectNodes(matchedConn), seg.text) : null)
+          ?? this.matchWordsFuzzy(page, collectNodes(connected), seg.text);
+        if (!fuzzy || !fuzzy.length) return;
+        words = fuzzy;
+        for (const w of words) totalWeight += w.weight;
+        scrollEl = words[0].range.startContainer.parentElement;
+      }
       this.previewWin = win;
-      if (scroll) {
-        const el = marked.startContainer.parentElement;
-        if (el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      if (words.length) {
+        win.CSS.highlights.set('readaloud-word-0', new win.Highlight(words[0].range));
+        this.previewWordState = { win, words, totalWeight, trackId: session.current?.id };
+        this.startWordHighlightLoop();
       }
-    } catch { /* reading view internals changed; just no highlight there */ }
+      // Keep the sentence in the middle of the page, unless the user scrolls.
+      if (scroll && scrollEl && Date.now() >= this.manualScrollUntil) {
+        const cRect = preview.containerEl.getBoundingClientRect();
+        const eRect = scrollEl.getBoundingClientRect();
+        const topLimit = cRect.top + cRect.height * 0.2;
+        const bottomLimit = cRect.top + cRect.height * 0.72;
+        if (eRect.top < topLimit || eRect.bottom > bottomLimit) {
+          scrollEl.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        }
+      }
+    } catch (err) {
+      console.warn('Read Aloud highlight:', err);
+    }
+  }
+
+  /**
+   * The words of `segText` in the page's words, ignoring anything that is not
+   * a letter or a digit: the best run of matches, with the words between them
+   * that the page has and the sentence does not. Null if too little matches.
+   */
+  matchWordsFuzzy(page: Document, nodes: Text[], segText: string): PreviewWord[] | null {
+    const norm = (str: string): string => {
+      let out = '';
+      for (const ch of str) if (isKey(ch)) out += foldCase(ch);
+      return out;
+    };
+    const needles = (segText.match(/\S+/g) ?? []).map(norm).filter(Boolean);
+    if (!needles.length) return null;
+    const domWords: { key: string; range: Range; weight: number }[] = [];
+    for (let ni = 0; ni < nodes.length; ni++) {
+      const data = nodes[ni].data;
+      for (const m of data.matchAll(/\S+/g)) {
+        const k = norm(m[0]);
+        if (!k) continue;
+        const r = page.createRange();
+        r.setStart(nodes[ni], m.index);
+        r.setEnd(nodes[ni], m.index + m[0].length);
+        const w = Math.max(2, m[0].length) + (/[.,;:!?)]$/.test(m[0]) ? 3 : 0);
+        domWords.push({ key: k, range: r, weight: w });
+      }
+    }
+    if (!domWords.length) return null;
+    let bestHits = 0;
+    let bestSpan: { key: string; range: Range; weight: number }[] | null = null;
+    for (let start = 0; start < domWords.length; start++) {
+      if (domWords[start].key !== needles[0]) continue;
+      let di = start;
+      let ni = 0;
+      let hits = 0;
+      const picked: { key: string; range: Range; weight: number }[] = [];
+      while (di < domWords.length && ni < needles.length) {
+        if (domWords[di].key === needles[ni]) {
+          picked.push(domWords[di]);
+          hits++;
+          di++;
+          ni++;
+        } else {
+          // The page may have a word the sentence does not (a footnote mark,
+          // a tag): skip up to four of them.
+          let found = false;
+          for (let look = 1; look <= 4 && di + look < domWords.length; look++) {
+            if (domWords[di + look].key === needles[ni]) {
+              di += look;
+              found = true;
+              break;
+            }
+          }
+          if (!found) ni++;
+        }
+      }
+      if (hits > bestHits) {
+        bestHits = hits;
+        bestSpan = picked;
+        if (bestHits === needles.length) break;
+      }
+    }
+    if (!bestSpan || bestHits < Math.max(1, Math.ceil(needles.length * 0.5))) return null;
+    return bestSpan.map(({ range, weight }) => ({ range, weight }));
+  }
+
+  /**
+   * Clicking a sentence in reading view reads it from there, like the pointer
+   * of a player. The sentence clicked is found by its text; the word clicked
+   * in it starts it, so a click in the middle of a long sentence is heard
+   * from there.
+   */
+  onPreviewClick(e: MouseEvent): void {
+    const session = this.session;
+    if (!session || session.view.getMode() !== 'preview') return;
+    const raw = e.target;
+    const target = raw instanceof Element ? raw : raw instanceof Node ? raw.parentElement : null;
+    if (!target) return;
+    const previewEl = session.view.previewMode.containerEl;
+    if (!previewEl.contains(target)) return;
+    if (target.closest('a, button, input, .clickable-icon, .readaloud-header-controls')) return;
+    const win = previewEl.ownerDocument.defaultView;
+    const sel = win?.getSelection();
+    if (sel && !sel.isCollapsed) return;
+    try {
+      const { renderer } = session.view.previewMode as unknown as PreviewInternals;
+      const sec = renderer.sections.find((s) => s.el.isConnected && s.el.contains(target));
+      const doc = session.cm.state.doc;
+      const all = segment(doc.toString(), { maxLength: this.settings.maxLength, filters: this.currentFilters() });
+      if (!all.length) return;
+      let best: SentencePick | null = null;
+      const page = previewEl.ownerDocument;
+      // The candidate whose text the click falls in; the first one if the
+      // click is outside them all.
+      const pickInContainer = (el: HTMLElement | null, candidates: Sentence[], secFrom: number | null): SentencePick | null => {
+        if (!el || !candidates.length) return null;
+        let chosen = candidates[0];
+        let word: string | null = null;
+        const caret = page.caretPositionFromPoint?.(e.clientX, e.clientY);
+        if (!caret || !el.contains(caret.offsetNode)) return { seg: chosen, word };
+        const caretNode: Node = caret.offsetNode;
+        const caretOffset = caret.offset;
+        const nodes: Text[] = [];
+        const walker = page.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        for (let n = walker.nextNode(); n; n = walker.nextNode()) nodes.push(n as Text);
+        let clickChars = 0;
+        for (const n of nodes) {
+          if (n === caretNode) {
+            clickChars += caretOffset;
+            break;
+          }
+          clickChars += n.data.length;
+        }
+        let bestDist = Infinity;
+        for (const seg of candidates) {
+          const hint = secFrom !== null && seg.from > secFrom
+            ? keyLength(speakable(doc.sliceString(secFrom, seg.from), this.currentFilters()))
+            : 0;
+          const found = matchText(nodes.map((n) => n.data), seg.text, hint);
+          if (!found) continue;
+          let startChars = 0;
+          let endChars = 0;
+          let domSlice = '';
+          for (let i = 0; i < nodes.length; i++) {
+            if (i < found.start[0]) startChars += nodes[i].data.length;
+            else if (i === found.start[0]) startChars += found.start[1];
+            if (i < found.end[0]) endChars += nodes[i].data.length;
+            else if (i === found.end[0]) { endChars += nodes[i].data.length ? found.end[1] : 0; break; }
+          }
+          if (clickChars >= startChars && clickChars <= endChars) {
+            chosen = seg;
+            for (let ni = found.start[0]; ni <= found.end[0]; ni++) {
+              const from = ni === found.start[0] ? found.start[1] : 0;
+              const to = ni === found.end[0] ? found.end[1] : nodes[ni].data.length;
+              domSlice += nodes[ni].data.slice(from, to);
+            }
+            // The clicked word, if it is not the sentence's first.
+            let rel = Math.max(0, clickChars - startChars);
+            while (rel > 0 && /\S/.test(domSlice[rel - 1])) rel--;
+            const prefixWords = (domSlice.slice(0, rel).match(/\S+/g) ?? []).length;
+            const segWords = [...seg.text.matchAll(/\S+/g)];
+            if (prefixWords > 0 && prefixWords < segWords.length) {
+              word = seg.text.slice(segWords[prefixWords].index);
+            }
+            break;
+          }
+          const dist = clickChars < startChars ? startChars - clickChars : clickChars - endChars;
+          if (dist < bestDist) {
+            bestDist = dist;
+            chosen = seg;
+          }
+        }
+        return { seg: chosen, word };
+      };
+      // The sections the click is in, by the note's line numbers.
+      if (sec && Number.isFinite(sec.lineStart) && Number.isFinite(sec.lineEnd)) {
+        const secFrom = doc.line(Math.min(Math.max(1, sec.lineStart + 1), doc.lines)).from;
+        const secTo = doc.line(Math.min(Math.max(1, sec.lineEnd + 1), doc.lines)).to;
+        const candidates = all.filter((s) => s.to > secFrom && s.from <= secTo);
+        best = pickInContainer(sec.el, candidates, secFrom);
+      }
+      // Failing that, the block clicked (a paragraph, a list item, a heading).
+      if (!best) {
+        const blockEl = target.closest<HTMLElement>('p, li, h1, h2, h3, h4, h5, h6, blockquote') ?? sec?.el ?? null;
+        const blockText = blockEl?.textContent?.trim();
+        if (blockText) {
+          best = pickInContainer(blockEl, all.filter((s) => matchText([blockText], s.text, 0)), null);
+        }
+      }
+      if (!best) return;
+      const targetSeg: Sentence = best.word ? { ...best.seg, text: best.word } : best.seg;
+      this.silence(session);
+      this.cancelSpeech();
+      session.customSentences = null;
+      session.next = null;
+      this.playhead = 0;
+      if (session.paused) {
+        session.paused = false;
+        void this.audioContext().resume();
+      }
+      this.manualScrollUntil = 0;
+      this.play(session, targetSeg);
+    } catch (err) {
+      console.warn('Read Aloud click-to-jump:', err);
+    }
+  }
+
+  /** The word highlights take the theme's accent color, so they match it. */
+  syncThemeAccent(): void {
+    try {
+      const probe = document.body.createSpan();
+      probe.setCssProps({ color: 'var(--color-green, var(--interactive-accent))', display: 'none' });
+      const col = getComputedStyle(probe).color;
+      probe.remove();
+      const m = col.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+      if (m) document.documentElement.setCssProps({ '--readaloud-accent-rgb': `${m[1]}, ${m[2]}, ${m[3]}` });
+    } catch { /* no theme to ask */ }
+  }
+
+  /**
+   * Moves the reading view's highlight on as the audio plays: the words are
+   * weighed by length, and the four newest are kept, each fainter than the
+   * last. It stops when the sentence does.
+   */
+  startWordHighlightLoop(): void {
+    if (this.wordRafId) window.cancelAnimationFrame(this.wordRafId);
+    const tick = (): void => {
+      const st = this.previewWordState;
+      const session = this.session;
+      if (!st || !session || !session.current || session.current.id !== st.trackId) {
+        this.wordRafId = 0;
+        return;
+      }
+      const track = session.current;
+      const dur = track.duration || Math.max(0.4, st.totalWeight * 0.055);
+      const elapsed = this.audio && track.startAt !== undefined ? Math.max(0, this.audio.currentTime - track.startAt) : 0;
+      const frac = Math.max(0, Math.min(0.9999, elapsed / dur));
+      let target = frac * st.totalWeight;
+      let wi = 0;
+      for (let i = 0; i < st.words.length; i++) {
+        target -= st.words[i].weight;
+        if (target <= 0) {
+          wi = i;
+          break;
+        }
+        wi = i;
+      }
+      const hl = st.win.CSS.highlights;
+      for (let age = 0; age < 4; age++) {
+        const idx = wi - age;
+        const name = 'readaloud-word-' + age;
+        if (idx >= 0) hl.set(name, new st.win.Highlight(st.words[idx].range));
+        else hl.delete(name);
+      }
+      this.wordRafId = window.requestAnimationFrame(tick);
+    };
+    this.wordRafId = window.requestAnimationFrame(tick);
   }
 
   clearPreviewHighlight(): void {
-    try { this.previewWin?.CSS.highlights.delete('readaloud-current'); } catch { /* closed */ }
+    if (this.wordRafId) {
+      window.cancelAnimationFrame(this.wordRafId);
+      this.wordRafId = 0;
+    }
+    this.previewWordState = null;
+    try {
+      const hl = this.previewWin?.CSS.highlights;
+      if (hl) {
+        hl.delete('readaloud-current');
+        for (let age = 0; age < 4; age++) hl.delete('readaloud-word-' + age);
+      }
+    } catch { /* closed */ }
     this.previewWin = null;
   }
 
@@ -824,7 +1420,16 @@ class ReadAloudPlugin extends Plugin {
   }
 
   updateStatus(): void {
+    this.updateHeaderControls();
+    this.updateMediaSession();
     const s = this.session;
+    // Clicks in the reading view being read start the reading there.
+    const nextEl = s && s.view.getMode() === 'preview' ? s.view.previewMode.containerEl : null;
+    if (this.activePreviewEl && this.activePreviewEl !== nextEl) {
+      this.activePreviewEl.classList.remove('readaloud-active-preview');
+    }
+    this.activePreviewEl = nextEl;
+    this.activePreviewEl?.classList.add('readaloud-active-preview');
     if (!s) {
       this.status.hide();
       return;
@@ -836,6 +1441,163 @@ class ReadAloudPlugin extends Plugin {
       this.pauseButton.dataset.icon = icon;
       setIcon(this.pauseButton, icon);
       setTooltip(this.pauseButton, s.paused ? 'Resume' : 'Pause', { placement: 'top' });
+    }
+  }
+
+  /**
+   * The controls in the note's header, before its own: play (or pause and
+   * resume), stop, and the speed. They show while reading, except play, which
+   * starts it; the note's own buttons stay where they are.
+   */
+  updateHeaderControls(): void {
+    const s = this.session;
+    if (!s) this.closeSpeedPopover();
+    for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+      const view = leaf.view as MarkdownView;
+      const actions = view.containerEl.querySelector<HTMLElement>('.view-actions');
+      if (!actions) continue;
+      let wrap = actions.querySelector<HTMLElement>('.readaloud-header-controls');
+      if (!wrap) {
+        const created = actions.createDiv({ cls: 'readaloud-header-controls' });
+        const mk = (cls: string, onClick: () => void): HTMLButtonElement => {
+          const btn = created.createEl('button', { cls: 'clickable-icon view-action ' + cls });
+          btn.type = 'button';
+          // Pressing a button must not take the focus from the note.
+          btn.addEventListener('mousedown', (e) => e.preventDefault());
+          btn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onClick();
+          });
+          return btn;
+        };
+        mk('readaloud-hdr-toggle', () => {
+          if (!this.session) void this.startInView(view, 'auto');
+          else this.togglePause();
+        });
+        mk('readaloud-hdr-stop', () => this.stop());
+        const speedBtn = mk('readaloud-hdr-speed', () => this.toggleSpeedPopover(speedBtn));
+        actions.insertBefore(created, actions.firstChild);
+        wrap = created;
+      }
+      const toggleBtn = wrap.querySelector<HTMLButtonElement>('.readaloud-hdr-toggle');
+      const stopBtn = wrap.querySelector<HTMLButtonElement>('.readaloud-hdr-stop');
+      const speedBtn = wrap.querySelector<HTMLButtonElement>('.readaloud-hdr-speed');
+      if (!toggleBtn || !stopBtn) continue;
+      const toggleIcon = !s || s.paused ? 'play' : 'pause';
+      const toggleTip = !s ? 'Read aloud (selection or note)' : s.paused ? 'Resume' : 'Pause';
+      if (toggleBtn.dataset.icon !== toggleIcon) {
+        toggleBtn.dataset.icon = toggleIcon;
+        setIcon(toggleBtn, toggleIcon);
+      }
+      toggleBtn.setAttribute('aria-label', toggleTip);
+      if (!stopBtn.dataset.icon) {
+        stopBtn.dataset.icon = 'square';
+        setIcon(stopBtn, 'square');
+        stopBtn.setAttribute('aria-label', 'Stop');
+      }
+      stopBtn.setCssProps({ display: s ? '' : 'none' });
+      if (speedBtn) {
+        speedBtn.setText(`${Number(this.settings.speed.toFixed(2))}×`);
+        speedBtn.setAttribute('aria-label', 'Reading speed');
+        speedBtn.setCssProps({ display: s ? '' : 'none' });
+      }
+    }
+  }
+
+  /** Opens the speed slider under the header's speed button, or closes it. */
+  toggleSpeedPopover(anchorBtn: HTMLElement): void {
+    if (this.speedPopover) {
+      this.closeSpeedPopover();
+      return;
+    }
+    const doc = anchorBtn.ownerDocument;
+    const pop = doc.body.createDiv({ cls: 'readaloud-speed-popover' });
+    const row = pop.createDiv({ cls: 'readaloud-speed-row' });
+    row.createSpan({ text: 'Speed' });
+    const val = row.createSpan({ cls: 'readaloud-speed-val', text: `${Number(this.settings.speed.toFixed(2))}×` });
+    const slider = pop.createEl('input');
+    slider.type = 'range';
+    slider.min = '0.7';
+    slider.max = '2.0';
+    slider.step = '0.05';
+    slider.value = String(this.settings.speed);
+    slider.addEventListener('input', () => {
+      const next = parseFloat(slider.value);
+      this.settings.speed = next;
+      const txt = `${Number(next.toFixed(2))}×`;
+      val.setText(txt);
+      for (const b of doc.querySelectorAll<HTMLElement>('.readaloud-hdr-speed')) b.setText(txt);
+      // What was prepared at the old speed is spoken again.
+      if (this.session) this.session.next = null;
+    });
+    slider.addEventListener('change', () => { void this.saveSettings(); });
+    const rect = anchorBtn.getBoundingClientRect();
+    const popRect = pop.getBoundingClientRect();
+    const left = Math.min(Math.max(8, rect.right - popRect.width), doc.documentElement.clientWidth - popRect.width - 8);
+    pop.setCssProps({ top: `${rect.bottom + 6}px`, left: `${left}px` });
+    const onDown = (ev: PointerEvent): void => {
+      const t = ev.target;
+      if (t instanceof Node && (pop.contains(t) || anchorBtn.contains(t))) return;
+      this.closeSpeedPopover();
+    };
+    const onKey = (ev: KeyboardEvent): void => {
+      if (ev.key === 'Escape') this.closeSpeedPopover();
+    };
+    doc.addEventListener('pointerdown', onDown, true);
+    doc.addEventListener('keydown', onKey, true);
+    this.speedPopover = { pop, doc, onDown, onKey };
+  }
+
+  closeSpeedPopover(): void {
+    const sp = this.speedPopover;
+    if (!sp) return;
+    sp.doc.removeEventListener('pointerdown', sp.onDown, true);
+    sp.doc.removeEventListener('keydown', sp.onKey, true);
+    sp.pop.remove();
+    this.speedPopover = null;
+  }
+
+  /**
+   * The media controls of the system (MPRIS, the buttons of Bluetooth
+   * earbuds) follow an <audio> element, so a silent one plays while reading,
+   * and its pause, stop and next do what the status bar does.
+   */
+  updateMediaSession(): void {
+    const s = this.session;
+    if (s && !s.paused) {
+      const el = this.ensureMediaEl();
+      if (el.paused) void el.play().catch(() => { /* the system may refuse */ });
+    } else if (this.mediaEl) {
+      if (!this.mediaEl.paused) this.mediaEl.pause();
+      if (!s) this.mediaEl.currentTime = 0;
+    }
+    if (!('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    if (!s) {
+      ms.playbackState = 'none';
+      ms.metadata = null;
+      for (const act of ['play', 'pause', 'stop', 'previoustrack', 'nexttrack'] as const) {
+        try { ms.setActionHandler(act, null); } catch { /* not supported */ }
+      }
+      return;
+    }
+    if (typeof MediaMetadata !== 'undefined') {
+      ms.metadata = new MediaMetadata({
+        title: s.file?.basename ?? 'Read Aloud',
+        artist: 'Obsidian Read Aloud',
+      });
+    }
+    ms.playbackState = s.paused ? 'paused' : 'playing';
+    const handlers: [MediaSessionAction, () => void][] = [
+      ['play', () => { if (this.session?.paused) this.togglePause(); }],
+      ['pause', () => { if (this.session && !this.session.paused) this.togglePause(); }],
+      ['stop', () => this.stop()],
+      ['previoustrack', () => this.skip(-1, 'sentence')],
+      ['nexttrack', () => this.skip(1, 'sentence')],
+    ];
+    for (const [act, fn] of handlers) {
+      try { ms.setActionHandler(act, fn); } catch { /* not supported */ }
     }
   }
 
@@ -854,6 +1616,7 @@ class ReadAloudPlugin extends Plugin {
   engineChanged(): void {
     this.stop();
     this.stopTest();
+    this.manualScrollUntil = 0;
     if (this.usingEdge()) this.piper.stop();
   }
 
@@ -1038,6 +1801,52 @@ class ReadAloudSettingTab extends PluginSettingTab {
             name: 'Scroll along',
             desc: 'Keep the sentence being read in view.',
             control: { type: 'toggle', key: 'follow', defaultValue: true },
+          },
+        ],
+      },
+      {
+        type: 'group',
+        heading: 'Filters',
+        items: [
+          {
+            name: 'Skip tables',
+            desc: 'Skip Markdown tables when reading.',
+            control: { type: 'toggle', key: 'skipTables', defaultValue: true },
+          },
+          {
+            name: 'Skip footnotes',
+            desc: 'Skip footnote definitions ([^id]: ...).',
+            control: { type: 'toggle', key: 'skipFootnotes', defaultValue: true },
+          },
+          {
+            name: 'Skip headings',
+            desc: 'Skip Markdown headings (# ...).',
+            control: { type: 'toggle', key: 'skipHeadings', defaultValue: false },
+          },
+          {
+            name: 'Skip blockquotes',
+            desc: 'Skip quoted blocks (> ...).',
+            control: { type: 'toggle', key: 'skipBlockquotes', defaultValue: false },
+          },
+          {
+            name: 'Skip callouts',
+            desc: 'Skip Obsidian callout blocks (> [!note] ...).',
+            control: { type: 'toggle', key: 'skipCallouts', defaultValue: false },
+          },
+          {
+            name: 'Skip inline code',
+            desc: 'Skip `inline code` spans.',
+            control: { type: 'toggle', key: 'skipInlineCode', defaultValue: false },
+          },
+          {
+            name: 'Skip inline math',
+            desc: 'Skip $inline math$ expressions.',
+            control: { type: 'toggle', key: 'skipInlineMath', defaultValue: false },
+          },
+          {
+            name: 'Skip tags',
+            desc: 'Skip #tags when reading.',
+            control: { type: 'toggle', key: 'skipTags', defaultValue: true },
           },
         ],
       },
