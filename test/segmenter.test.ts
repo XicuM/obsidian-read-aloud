@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import { segment, speakable } from '../src/segmenter.ts';
+import type { Filters } from '../src/segmenter.ts';
 
-const texts = (src: string, opts?: { maxLength?: number }) => segment(src, opts).map((s) => s.text);
+const texts = (src: string, opts?: { maxLength?: number; filters?: Filters }) => segment(src, opts).map((s) => s.text);
 
 test('skips front matter, code, math and comments', () => {
   const src = [
@@ -92,6 +93,41 @@ test('comments, links, code and math are never cut, so hidden text stays hidden'
   assert.deepStrictEqual(texts('Lásd [Mi ez? Útmutató](https://x.y/z) most.'), ['Lásd Mi ez? Útmutató most.']);
   assert.deepStrictEqual(texts('Link [[Jegyzet. Kettő|Alias]] vége. `kód. Kód` és $a. B$ vége.'),
     ['Link Alias vége.', 'kód. Kód és a. B vége.']);
+});
+
+test('block filters leave out headings, tables, footnotes, quotes and callouts', () => {
+  const src = [
+    '# Cím', '',
+    'Szöveg.', '',
+    '> [!note] Megjegyzés', '',
+    '> Idézet.', '',
+    '| a | b |', '',
+    'Szöveg.[^1]', '',
+    '[^1]: Lábjegyzet.',
+  ].join('\n');
+  assert.deepStrictEqual(texts(src),
+    ['Cím', 'Szöveg.', 'Megjegyzés', 'Idézet.', 'a, b', 'Szöveg.', 'Lábjegyzet.']);
+  assert.deepStrictEqual(texts(src, { filters: {
+    skipHeadings: true, skipFootnotes: true, skipTables: true, skipBlockquotes: true, skipCallouts: true,
+  } }), ['Szöveg.', 'Szöveg.']);
+});
+
+test('footnote definitions form blocks of their own, skipped only when told to', () => {
+  assert.deepStrictEqual(texts('Szöveg.[^1]\n\n[^1]: A lábjegyzet.'), ['Szöveg.', 'A lábjegyzet.']);
+  assert.deepStrictEqual(texts('Szöveg.[^1]\n\n[^1]: A lábjegyzet.', { filters: { skipFootnotes: true } }),
+    ['Szöveg.']);
+});
+
+test('inline filters leave out code, math and tags', () => {
+  const src = 'Kód `x+1` és math $a+b$ valamint #cimke itt.';
+  assert.deepStrictEqual(texts(src), ['Kód x+1 és math a+b valamint cimke itt.']);
+  assert.deepStrictEqual(texts(src, { filters: { skipInlineCode: true, skipInlineMath: true, skipTags: true } }),
+    ['Kód és math valamint itt.']);
+});
+
+test('a too long sentence is paused at semicolons and colons as well', () => {
+  assert.deepStrictEqual(texts('alma, körte; szilva: barack.', { maxLength: 9 }),
+    ['alma,', 'körte;', 'szilva:', 'barack.']);
 });
 
 test('Chinese and Japanese sentences, and text without spaces', () => {

@@ -28,7 +28,7 @@ const RULE = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
 export interface Block {
   from: number;
   to: number;
-  kind: 'heading' | 'table' | 'callout' | 'quote' | 'item' | 'paragraph';
+  kind: 'heading' | 'table' | 'callout' | 'quote' | 'item' | 'paragraph' | 'footnote';
 }
 
 /** A sentence: its source range, what is spoken, and its block's range. */
@@ -37,6 +37,18 @@ export interface Sentence {
   to: number;
   text: string;
   block: { from: number; to: number };
+}
+
+/** Which parts of the Markdown are left out of what is read, from the settings. */
+export interface Filters {
+  skipTables?: boolean;
+  skipFootnotes?: boolean;
+  skipHeadings?: boolean;
+  skipBlockquotes?: boolean;
+  skipCallouts?: boolean;
+  skipInlineCode?: boolean;
+  skipInlineMath?: boolean;
+  skipTags?: boolean;
 }
 
 /** Splits text into lines with their start offsets. */
@@ -113,6 +125,8 @@ function blocks(text: string): Block[] {
       const prefix = m[1].length + (item ? item[1].length : 0);
       if (state.current && state.current.kind === 'quote' && !item) state.current.to = line.end;
       else open(line.start + prefix, line.end, 'quote');
+    } else if (/^\s*\[\^[^\]]+\]:/.test(t)) {
+      open(line.start, line.end, 'footnote');
     } else if ((m = LIST_ITEM.exec(t))) {
       open(line.start + m[1].length, line.end, 'item');
     } else if (state.current && state.current.kind !== 'quote') {
@@ -128,7 +142,7 @@ function blocks(text: string): Block[] {
 const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', ndash: '–', mdash: '—', hellip: '…' };
 
 /** Turns a piece of Markdown source into the words that are spoken. */
-function speakable(source: string): string {
+function speakable(source: string, filters: Filters = {}): string {
   let s = source;
   s = s.replace(/^\[\^[^\]]*\]:\s*/, '');                         // footnote definition
   s = s.replace(/\s+#+\s*$/, '');                                 // closing #s of a heading
@@ -144,8 +158,8 @@ function speakable(source: string): string {
   s = s.replace(/<https?:[^>]*>/g, ' ');
   s = s.replace(/\bhttps?:\/\/\S+/g, ' ');
   s = s.replace(/<\/?[a-zA-Z][^>]*>/g, ' ');                    // HTML tags
-  s = s.replace(/`([^`]*)`/g, '$1');
-  s = s.replace(/\$([^$\n]+)\$/g, '$1');
+  s = s.replace(/`([^`]*)`/g, filters.skipInlineCode ? ' ' : '$1');
+  s = s.replace(/\$([^$\n]+)\$/g, filters.skipInlineMath ? ' ' : '$1');
   s = s.replace(/(^|\s)\^[\w-]+\s*$/gm, '$1');                  // block ids
   s = s.replace(/^[ \t]*(?:>[ \t]?)+/gm, '');                   // quote marks on later lines
   // List marks on later lines of a quote; the first line's mark is already
@@ -154,7 +168,7 @@ function speakable(source: string): string {
   s = s.replace(/(\*\*|__|~~|==)/g, '');
   s = s.replace(/(^|[^\w*])\*(?=\S)|(\S)\*(?=[^\w*]|$)/g, '$1$2');
   s = s.replace(/(^|[^\p{L}\p{N}_])_(?=\S)|(\S)_(?=[^\p{L}\p{N}_]|$)/gu, '$1$2');
-  s = s.replace(/(^|\s)#([\p{L}\p{N}_/-]+)/gu, '$1$2');         // #tags
+  s = s.replace(/(^|\s)#([\p{L}\p{N}_/-]+)/gu, filters.skipTags ? '$1' : '$1$2'); // #tags
   s = s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m: string, e: string) => {       // HTML entities
     if (e[0] !== '#') return ENTITIES[e.toLowerCase()] || m;
     const code = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
@@ -288,9 +302,14 @@ function cut(text: string, max: number, masked = mask(text)): [number, number][]
  * paragraph (heading, list item…) it belongs to. A sentence longer than
  * `maxLength` characters is cut at commas, or else between words.
  */
-function segment(source: string, { maxLength = 300 }: { maxLength?: number } = {}): Sentence[] {
+function segment(source: string, { maxLength = 300, filters = {} }: { maxLength?: number; filters?: Filters } = {}): Sentence[] {
   const result: Sentence[] = [];
   for (const b of blocks(source)) {
+    if (b.kind === 'table' && filters.skipTables) continue;
+    if (b.kind === 'footnote' && filters.skipFootnotes) continue;
+    if (b.kind === 'heading' && filters.skipHeadings) continue;
+    if (b.kind === 'quote' && filters.skipBlockquotes) continue;
+    if (b.kind === 'callout' && filters.skipCallouts) continue;
     const body = source.slice(b.from, b.to);
     const masked = mask(body);
     const block = { from: b.from, to: b.from + body.trimEnd().length };
@@ -299,7 +318,7 @@ function segment(source: string, { maxLength = 300 }: { maxLength?: number } = {
       const start = bounds[i - 1];
       for (const [x, y] of cut(body.slice(start, bounds[i]), maxLength, masked.slice(start, bounds[i]))) {
         const piece = body.slice(start + x, start + y);
-        const text = speakable(piece);
+        const text = speakable(piece, filters);
         if (!text) continue;
         const lead = piece.length - piece.trimStart().length;
         const trail = piece.length - piece.trimEnd().length;
