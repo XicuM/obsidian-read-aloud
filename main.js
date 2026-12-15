@@ -1998,15 +1998,20 @@ var ReadAloudPlugin = class extends import_obsidian.Plugin {
       const cm = editorView(view);
       const sel = cm ? this.getSelectedText(view, cm) : "";
       if (!sel) return;
-      e.preventDefault();
-      const menu = new import_obsidian.Menu();
+      const ev = e;
+      if (e.defaultPrevented && !ev.__readingMenu) return;
+      const menu = ev.__readingMenu ?? new import_obsidian.Menu();
       menu.addItem((item) => item.setTitle("Read selection aloud").setIcon("volume-2").onClick(() => {
         void this.startInView(view, "selection");
       }));
-      menu.addItem((item) => item.setTitle("Copy").setIcon("copy").onClick(() => {
-        void navigator.clipboard.writeText(sel);
-      }));
-      menu.showAtMouseEvent(e);
+      if (!ev.__readingMenu) {
+        e.preventDefault();
+        ev.__readingMenu = menu;
+        menu.addItem((item) => item.setTitle("Copy").setIcon("lucide-copy").setSection("clipboard").onClick(() => {
+          void navigator.clipboard.writeText(sel);
+        }));
+        queueMicrotask(() => menu.showAtMouseEvent(e));
+      }
     });
     this.registerDomEvent(document, "click", (e) => this.onPreviewClick(e), true);
     this.registerDomEvent(document, "wheel", (e) => {
