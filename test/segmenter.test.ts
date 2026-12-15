@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert';
-import { segment, speakable } from '../src/segmenter.ts';
+import { segment, speakable, blocks } from '../src/segmenter.ts';
 import type { Filters } from '../src/segmenter.ts';
 
 const texts = (src: string, opts?: { maxLength?: number; filters?: Filters }) => segment(src, opts).map((s) => s.text);
@@ -112,10 +112,47 @@ test('block filters leave out headings, tables, footnotes, quotes and callouts',
   } }), ['Szöveg.', 'Szöveg.']);
 });
 
+test('each block filter skips only its own kind of block', () => {
+  const src = [
+    '# Cím', '',
+    '> [!note] Megjegyzés', '',
+    '> Idézet.', '',
+    '| a | b |', '',
+    'Szöveg.[^1]', '',
+    '[^1]: Lábjegyzet.',
+  ].join('\n');
+  assert.deepStrictEqual(texts(src, { filters: { skipHeadings: true } }),
+    ['Megjegyzés', 'Idézet.', 'a, b', 'Szöveg.', 'Lábjegyzet.']);
+  assert.deepStrictEqual(texts(src, { filters: { skipTables: true } }),
+    ['Cím', 'Megjegyzés', 'Idézet.', 'Szöveg.', 'Lábjegyzet.']);
+  assert.deepStrictEqual(texts(src, { filters: { skipBlockquotes: true } }),
+    ['Cím', 'Megjegyzés', 'a, b', 'Szöveg.', 'Lábjegyzet.']);
+  assert.deepStrictEqual(texts(src, { filters: { skipCallouts: true } }),
+    ['Cím', 'Idézet.', 'a, b', 'Szöveg.', 'Lábjegyzet.']);
+  assert.deepStrictEqual(texts(src, { filters: { skipFootnotes: true } }),
+    ['Cím', 'Megjegyzés', 'Idézet.', 'a, b', 'Szöveg.']);
+});
+
 test('footnote definitions form blocks of their own, skipped only when told to', () => {
   assert.deepStrictEqual(texts('Szöveg.[^1]\n\n[^1]: A lábjegyzet.'), ['Szöveg.', 'A lábjegyzet.']);
   assert.deepStrictEqual(texts('Szöveg.[^1]\n\n[^1]: A lábjegyzet.', { filters: { skipFootnotes: true } }),
     ['Szöveg.']);
+});
+
+test('a footnote definition spanning lines is one block, detected by its [^id]: first line', () => {
+  const src = [
+    'Szöveg.[^1]', '',
+    '[^1]: Első sora a lábjegyzetnek.',
+    'Második sora is hozzá tartozik.', '',
+    'Vége.',
+  ].join('\n');
+  const footnotes = blocks(src).filter((b) => b.kind === 'footnote');
+  assert.strictEqual(footnotes.length, 1);
+  assert.strictEqual(src.slice(footnotes[0].from, footnotes[0].to),
+    '[^1]: Első sora a lábjegyzetnek.\nMásodik sora is hozzá tartozik.');
+  assert.deepStrictEqual(texts(src),
+    ['Szöveg.', 'Első sora a lábjegyzetnek.', 'Második sora is hozzá tartozik.', 'Vége.']);
+  assert.deepStrictEqual(texts(src, { filters: { skipFootnotes: true } }), ['Szöveg.', 'Vége.']);
 });
 
 test('inline filters leave out code, math and tags', () => {
@@ -123,6 +160,18 @@ test('inline filters leave out code, math and tags', () => {
   assert.deepStrictEqual(texts(src), ['Kód x+1 és math a+b valamint cimke itt.']);
   assert.deepStrictEqual(texts(src, { filters: { skipInlineCode: true, skipInlineMath: true, skipTags: true } }),
     ['Kód és math valamint itt.']);
+});
+
+test('each inline filter skips only its own span', () => {
+  const src = 'Kód `x+1` és math $a+b$ valamint #cimke itt.';
+  assert.deepStrictEqual(texts(src, { filters: { skipInlineCode: true } }),
+    ['Kód és math a+b valamint cimke itt.']);
+  assert.deepStrictEqual(texts(src, { filters: { skipInlineMath: true } }),
+    ['Kód x+1 és math valamint cimke itt.']);
+  assert.deepStrictEqual(texts(src, { filters: { skipTags: true } }),
+    ['Kód x+1 és math a+b valamint itt.']);
+  // skipTags does not touch block ids (^id), which are always left out
+  assert.deepStrictEqual(texts('Vég ^id1', { filters: { skipTags: true } }), ['Vég']);
 });
 
 test('a too long sentence is paused at semicolons and colons as well', () => {

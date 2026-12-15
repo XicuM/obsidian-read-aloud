@@ -42,7 +42,7 @@ function tab(engine: EngineState | null, settings: Partial<ReadAloudSettings> = 
 interface Row {
   name?: string;
   heading: string;
-  control?: { key: string; options?: Record<string, string> };
+  control?: { key: string; type?: string; defaultValue?: unknown; options?: Record<string, string> };
   action?: unknown;
   render?: unknown;
 }
@@ -108,6 +108,25 @@ test('a changed setting is saved, trimmed', async () => {
   assert.deepStrictEqual([saved, forgot], [1, 1]);
 });
 
+test('the Filters group declares every filter as a toggle, in order, with its default value', () => {
+  const t = tab(null);
+  const groups: string[] = [];
+  for (const d of t.getSettingDefinitions()) {
+    if ('type' in d && d.type === 'group') groups.push(d.heading ?? '');
+  }
+  assert.deepStrictEqual(groups, ['Speech engine', 'Voice', 'Download voices', 'Reading', 'Filters', 'Advanced']);
+
+  const filterRows = rows(t.getSettingDefinitions()).filter((r) => r.heading === 'Filters');
+  const expected = ['skipTables', 'skipFootnotes', 'skipHeadings', 'skipBlockquotes',
+    'skipCallouts', 'skipInlineCode', 'skipInlineMath', 'skipTags'];
+  assert.deepStrictEqual(filterRows.map((r) => r.control?.key), expected);
+  for (const r of filterRows) {
+    const control = must(r.control);
+    assert.strictEqual(control.type, 'toggle', r.name);
+    assert.strictEqual(control.defaultValue, DEFAULT_SETTINGS[control.key as keyof ReadAloudSettings], r.name);
+  }
+});
+
 test('Piper is the engine unless Edge is chosen', () => {
   assert.strictEqual(DEFAULT_SETTINGS.engine, 'piper');
   const all = rows(tab(null).getSettingDefinitions());
@@ -136,7 +155,7 @@ for (const state of ['checking', 'error', 'ok'] as const) {
       if (r.control) assert.ok(r.control.key in DEFAULT_SETTINGS, `${r.name}: ${r.control.key} is a setting`);
     }
     const headings = new Set(all.map((r) => r.heading));
-    for (const h of ['Speech engine', 'Voice', 'Reading', 'Advanced']) assert.ok(headings.has(h), h);
+    for (const h of ['Speech engine', 'Voice', 'Reading', 'Filters', 'Advanced']) assert.ok(headings.has(h), h);
     assert.ok(!headings.has('Download voices'));
     assert.ok(all.some((r) => r.name === 'Microsoft Edge voices'));
     assert.ok(all.some((r) => r.name === 'Listen to this voice'));
@@ -158,4 +177,15 @@ test('changing the engine stops reading and redraws the settings', async () => {
   assert.strictEqual(t.plugin.settings.engine, 'edge');
   assert.strictEqual(changed, 1);
   assert.strictEqual((t as unknown as { updates: number }).updates, before + 1);
+});
+
+test('the filter toggles default to skipping noise, and to reading the rest', () => {
+  assert.strictEqual(DEFAULT_SETTINGS.skipTables, true);
+  assert.strictEqual(DEFAULT_SETTINGS.skipFootnotes, true);
+  assert.strictEqual(DEFAULT_SETTINGS.skipTags, true);
+  assert.strictEqual(DEFAULT_SETTINGS.skipHeadings, false);
+  assert.strictEqual(DEFAULT_SETTINGS.skipBlockquotes, false);
+  assert.strictEqual(DEFAULT_SETTINGS.skipCallouts, false);
+  assert.strictEqual(DEFAULT_SETTINGS.skipInlineCode, false);
+  assert.strictEqual(DEFAULT_SETTINGS.skipInlineMath, false);
 });

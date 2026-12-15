@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert';
-import { matchText, keyLength } from '../src/text-match.ts';
+import { matchText, keyLength, isKey, foldCase } from '../src/text-match.ts';
 import { must } from './must.ts';
 
 const cut = (pieces: string[], found: ReturnType<typeof matchText>) => {
@@ -40,4 +40,15 @@ test('letters whose lowercase is longer, and letters outside the BMP', () => {
   const cjk = ['前文。', '𠀀字在此。'];
   const c = matchText(cjk, '𠀀字在此。');
   assert.strictEqual(cut(cjk, c), '𠀀字在此。');
+});
+
+test('isKey and foldCase: the code points texts are compared by', () => {
+  assert.strictEqual(isKey('a'), true);
+  assert.strictEqual(isKey('7'), true);
+  assert.strictEqual(isKey('-'), false);
+  assert.strictEqual(isKey(','), false);
+  assert.strictEqual(foldCase('A'), 'a');
+  assert.strictEqual(foldCase('Á'), 'á');
+  // "İ" lowercases to two code points: folded back to itself.
+  assert.strictEqual(foldCase('İ'), 'İ');
 });
