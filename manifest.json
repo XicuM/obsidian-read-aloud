@@ -1,7 +1,7 @@
 {
   "id": "read-aloud",
   "name": "Read Aloud",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "minAppVersion": "1.13.1",
   "description": "Read notes aloud sentence by sentence with a natural Piper voice that runs on your computer (through calibre) or, optionally, Microsoft Edge's online voices, highlighting the sentence being read.",
   "author": "Laszlo Repassy",
