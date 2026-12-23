@@ -231,7 +231,7 @@ function sentenceStarts(text: string): number[] {
 /** Offsets where a too long sentence may be cut: after , ; : or a dash. */
 function clauseStarts(text: string): number[] {
   const starts: number[] = [];
-  const re = /(?:[,;:]|\s[–—-])\s+|[，、；：]\s*/g;
+  const re = /(?:[,;:]|\s[–—-])\s+|—\s*|[，、；：]\s*/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(text))) {
     const next = m.index + m[0].length;

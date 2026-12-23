@@ -32,7 +32,8 @@ var main_exports = {};
 __export(main_exports, {
   DEFAULT_SETTINGS: () => DEFAULT_SETTINGS,
   ReadAloudSettingTab: () => ReadAloudSettingTab,
-  default: () => main_default
+  default: () => main_default,
+  preparePiperText: () => preparePiperText
 });
 module.exports = __toCommonJS(main_exports);
 var import_obsidian = require("obsidian");
@@ -216,7 +217,7 @@ function sentenceStarts(text) {
 }
 function clauseStarts(text) {
   const starts = [];
-  const re = /(?:[,;:]|\s[–—-])\s+|[，、；：]\s*/g;
+  const re = /(?:[,;:]|\s[–—-])\s+|—\s*|[，、；：]\s*/g;
   let m;
   while (m = re.exec(text)) {
     const next = m.index + m[0].length;
@@ -1828,7 +1829,7 @@ function editorView(view) {
   return editor?.cm ?? null;
 }
 function preparePiperText(text) {
-  return text.replace(/\s*\(\s*/g, ", ").replace(/\s*\)(?=[.,;:!?])/g, "").replace(/\s*\)\s*/g, ", ").replace(/(?<!\d):\s+/g, "; ").replace(/(?<!\d):$/g, ".").replace(/\s*,\s*,+/g, ", ").replace(/^,\s*/, "").trim();
+  return text.replace(/(?<!\d):\s+/g, "; ").replace(/(?<!\d):$/g, ".").replace(/\s*\(\s*/g, ", ").replace(/\s*\)(?=[.,;:!?])/g, "").replace(/\s*\)\s*/g, ", ").replace(/\s*—(?=[.,;:!?])/g, "").replace(/\s*—\s*/g, ", ").replace(/\s+–\s+/g, ", ").replace(/([.;:!?])\s*,+/g, "$1").replace(/\s*,\s*,+/g, ", ").replace(/^,\s*/, "").replace(/,\s*$/, "").trim();
 }
 var DEFAULT_SETTINGS = {
   engine: "piper",
@@ -3687,5 +3688,6 @@ var main_default = ReadAloudPlugin;
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
   DEFAULT_SETTINGS,
-  ReadAloudSettingTab
+  ReadAloudSettingTab,
+  preparePiperText
 });

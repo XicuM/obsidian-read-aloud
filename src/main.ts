@@ -176,19 +176,25 @@ function editorView(view: MarkdownView): EditorView | null {
 
 /**
  * The text as Piper reads it best. Piper takes a colon as nothing at all and
- * stumbles over brackets, but it knows what a comma, a semicolon and a full
- * stop are: those become the pauses. "10:30" keeps its colon, and ":" at the
- * end of a piece becomes a full stop.
+ * stumbles over brackets and em dashes, but it knows what a comma, a semicolon
+ * and a full stop are: those become the pauses. "10:30" keeps its colon,
+ * numeric ranges like "2020–2025" keep their en dash, and ":" at the end of a
+ * piece becomes a full stop.
  */
 function preparePiperText(text: string): string {
   return text
+    .replace(/(?<!\d):\s+/g, '; ')
+    .replace(/(?<!\d):$/g, '.')
     .replace(/\s*\(\s*/g, ', ')
     .replace(/\s*\)(?=[.,;:!?])/g, '')
     .replace(/\s*\)\s*/g, ', ')
-    .replace(/(?<!\d):\s+/g, '; ')
-    .replace(/(?<!\d):$/g, '.')
+    .replace(/\s*—(?=[.,;:!?])/g, '')
+    .replace(/\s*—\s*/g, ', ')
+    .replace(/\s+–\s+/g, ', ')
+    .replace(/([.;:!?])\s*,+/g, '$1')
     .replace(/\s*,\s*,+/g, ', ')
     .replace(/^,\s*/, '')
+    .replace(/,\s*$/, '')
     .trim();
 }
 
@@ -2163,4 +2169,4 @@ class HelpModal extends Modal {
 }
 
 export default ReadAloudPlugin;
-export { ReadAloudSettingTab, DEFAULT_SETTINGS };
+export { ReadAloudSettingTab, DEFAULT_SETTINGS, preparePiperText };

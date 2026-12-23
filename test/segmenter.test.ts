@@ -179,6 +179,13 @@ test('a too long sentence is paused at semicolons and colons as well', () => {
     ['alma,', 'körte;', 'szilva:', 'barack.']);
 });
 
+test('a too long sentence splits on unspaced em dashes but not numeric en-dash ranges', () => {
+  assert.deepStrictEqual(texts('first—second—third.', { maxLength: 10 }),
+    ['first—', 'second—', 'third.']);
+  assert.deepStrictEqual(texts('2020–2025 nextword', { maxLength: 12 }),
+    ['2020–2025', 'nextword']);
+});
+
 test('Chinese and Japanese sentences, and text without spaces', () => {
   assert.deepStrictEqual(texts('这是第一句。这是第二句！'), ['这是第一句。', '这是第二句！']);
   const long = segment('没有空格也没有标点'.repeat(40), { maxLength: 120 });
